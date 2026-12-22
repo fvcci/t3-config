@@ -44,9 +44,12 @@ class DotTest(unittest.TestCase):
 
     def test_wrong_conversation_is_rejected(self):
         footer = self.dot["footer"]
-        status = "Dot · idle  ⌃c to close"
-        self.assertFalse(footer(["Another Dot", status]))
-        self.assertEqual(footer(["Felix's Dot", status]), status)
+        for hint in ("⌃c to close", "^c to close"):
+            with self.subTest(hint=hint):
+                status = "Dot · idle  " + hint
+                self.assertFalse(footer(["Another Dot", status]))
+                self.assertEqual(footer(["Felix's Dot", status]), status)
+        self.assertFalse(footer(["Felix's Dot", "Dot · idle"]))
 
     def relay(self, history, response, message="new question"):
         """Run the relay against synthetic terminal screens and a virtual clock."""

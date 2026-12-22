@@ -136,7 +136,7 @@ def transcript(lines):
 
 
 def footer(lines):
-    if (len(lines) >= 2 and "⌃c to close" in lines[-1]
+    if (len(lines) >= 2 and ("⌃c to close" in lines[-1] or "^c to close" in lines[-1])
             and lines[-2].strip().replace("’", "'") == NAME.replace("’", "'")):
         return lines[-1]
     return ""
