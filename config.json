@@ -1,0 +1,67 @@
+{
+  "favorites": [
+    {
+      "provider": "claudeAgent",
+      "model": "claude-fable-5-2"
+    },
+    {
+      "provider": "codex",
+      "model": "gpt-daybreak-blue-latest"
+    },
+    {
+      "provider": "acpRegistry_devin",
+      "model": "gemini-4-neon-high"
+    },
+    {
+      "provider": "acpRegistry_devin",
+      "model": "claude-fable-5-2-medium"
+    },
+    {
+      "provider": "acpRegistry_devin_cloud",
+      "model": "default"
+    },
+    {
+      "provider": "acpRegistry_felix_dot",
+      "model": "felix-dot"
+    },
+    {
+      "provider": "codex",
+      "model": "gpt-6.3-astra"
+    }
+  ],
+  "providerInstances": {
+    "acpRegistry_devin": {
+      "driver": "acpRegistry",
+      "displayName": "Devin",
+      "enabled": true,
+      "config": {
+        "agentId": "devin",
+        "distribution": "auto",
+        "registryIconUrl": "https://cdn.agentclientprotocol.com/registry/v1/latest/devin.svg"
+      }
+    },
+    "acpRegistry_devin_cloud": {
+      "driver": "acpRegistry",
+      "displayName": "Devin Cloud",
+      "accentColor": "#8be9fd",
+      "enabled": true,
+      "config": {
+        "source": "local",
+        "commandArgs": [
+          "acp",
+          "--cloud"
+        ]
+      }
+    },
+    "acpRegistry_felix_dot": {
+      "driver": "acpRegistry",
+      "displayName": "Felix’s Dot",
+      "accentColor": "#ffcf32",
+      "enabled": true,
+      "config": {
+        "source": "local",
+        "commandArgs": []
+      }
+    }
+  }
+}

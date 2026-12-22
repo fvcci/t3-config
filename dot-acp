@@ -1,0 +1,401 @@
+#!/usr/bin/env python3
+"""T3 local ACP v1 provider for the signed-in Codex /dot conversation."""
+import argparse
+import contextlib
+import fcntl
+import json
+import os
+import pty
+import re
+import select
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import threading
+import time
+import unicodedata
+import uuid
+
+import pyte
+
+MODEL = "felix-dot"
+NAME = "Felix’s Dot"
+CODEX = "codex"
+WRAPPER = re.compile(r"<(t3_code(?:_orchestration)?_instructions)>.*?</\1>\s*<user_request>\n(.*)\n</user_request>\s*", re.S)
+ROW = re.compile(r"^\s*(?:(\d\d:\d\d) (you|dot))?\s*│ ?(.*)$")
+INLINE_CONTEXT = re.compile(r"^[ \t]*(?:\[Attached |Untrusted captured-window data follows as JSON\.|"
+                            r"\[Optional captured-window context was truncated)", re.M)
+RECEIPT = re.compile(r"(?:Read|Delivered)(?: \d\d:\d\d)?")
+IDLE = "Dot · idle"
+EMPTY = "› Ask Codex to do anything"
+
+
+class DotError(Exception):
+    """Only known, non-private errors may go back to the T3 client."""
+
+
+def user_text(blocks):
+    parts = []
+    for block in blocks:
+        if block.get("type") != "text":
+            raise DotError("Dot accepts text only. Remove attachments.")
+        text = block["text"].replace("\r\n", "\n")
+        if text.lstrip().startswith("<runtime_info>In case you're asked: you are running in T3 Code"):
+            continue
+        if re.fullmatch(r"\s*<(external_\w+)[^>]*>.*?</\1>\s*", text, re.S):
+            continue
+        while match := WRAPPER.fullmatch(text):
+            text = match[2]
+        # On a provider restart T3 can prepend the old thread to this turn.
+        # A second separator in the transcript makes the boundary ambiguous.
+        boundary = "\n\nUser message:\n"
+        if text.startswith("Context handoff (") and text.count(boundary) == 1:
+            text = text.partition(boundary)[2]
+        if boundary in text:
+            raise DotError("Cannot separate the message from T3 history. Start a new thread.")
+        if re.match(r"\s*<(?:t3_code|external_|runtime_info|environment_context|AGENTS)", text):
+            raise DotError("Unrecognized T3 context. Nothing was sent.")
+        parts.append(text)
+    if len(parts) != 1 or not parts[0].strip():
+        raise DotError("Expected one text message. Nothing was sent.")
+    message = parts[0]
+    # T3 appends private source IDs and surrounding context. Only the selected
+    # lines and the user's comment belong in the Dot conversation.
+    if "<assistant_citations>" in message:
+        invalid = DotError("Could not match the quoted reply. Nothing was sent.")
+        body, _, trailer = message.partition("\n\n<assistant_citations>\n")
+        header, _, payload = trailer.partition("\n")
+        data, closing, rest = payload.partition("\n</assistant_citations>")
+        if not header.startswith("The following ") or not closing or rest.strip():
+            raise invalid
+        try:
+            entries = json.loads(data)
+        except (ValueError, RecursionError):
+            raise invalid from None
+        if not isinstance(entries, list) or not entries:
+            raise invalid
+        quotes = {}
+        for entry in entries:
+            if not isinstance(entry, dict) or not isinstance(entry.get("citation"), dict):
+                raise invalid
+            key, citation = entry.get("id"), entry["citation"]
+            quote, comment = citation.get("text"), citation.get("comment", "")
+            if (not isinstance(key, str) or not re.fullmatch(r"assistant-quote-[1-9][0-9]*", key)
+                    or key in quotes or citation.get("version") != 1
+                    or not isinstance(quote, str) or not quote.strip() or not isinstance(comment, str)):
+                raise invalid
+            quoted = "> " + quote.replace("\r\n", "\n").replace("\n", "\n> ")
+            quotes[key] = quoted + ("\n\n" + comment.replace("\r\n", "\n") if comment else "")
+        chunks = re.split(r"\[(assistant-quote-[0-9]+)\]", body)
+        if set(chunks[1::2]) != quotes.keys():
+            raise invalid
+        chunks[1::2] = [quotes[key] for key in chunks[1::2]]
+        message = "\n\n".join(chunk.strip("\n") for chunk in chunks if chunk.strip())
+    if re.search(r"</?(?:t3_\w+|external_\w+|user_request|runtime_info|environment_context|AGENTS)\b"
+                 r"|Context handoff \(|\[Historical |Imported conversation history from before this thread"
+                 r"|t3_thread_read\(", message, re.I):
+        raise DotError("Cannot forward T3 context to Dot. Start a new thread.")
+    if INLINE_CONTEXT.search(message):
+        raise DotError("Remove attachments and captured-window context. Nothing was sent.")
+    if re.search(r"</?assistant_citations\b|\[assistant-quote-|t3-citation://", message, re.I):
+        raise DotError("Unresolved T3 quote. Nothing was sent.")
+    if any(unicodedata.category(ch) in ("Cc", "Cs") and ch != "\n" for ch in message):
+        raise DotError("Remove control characters before sending.")
+    if len(message.encode()) > 8192 or message.count("\n") > 50:
+        raise DotError("Split the message into shorter parts to verify the terminal echo.")
+    return message
+
+
+def matches_message(lines, message):
+    # Allow padding and wraps, but preserve spaces within each rendered line.
+    remaining = unicodedata.normalize("NFC", message).strip()
+    for line in lines:
+        part = unicodedata.normalize("NFC", line).strip()
+        if not remaining.startswith(part):
+            return False
+        remaining = remaining[len(part):].lstrip()
+    return not remaining
+
+
+def transcript(lines):
+    result = []
+    for line in lines:
+        if line.startswith("› "):
+            break
+        row = ROW.match(line)
+        if not row:
+            continue
+        if row[1]:
+            result.append((row[1], row[2], [row[3]]))
+        elif result:
+            result[-1][2].append(row[3])
+    return result
+
+
+def footer(lines):
+    if (len(lines) >= 2 and ("⌃c to close" in lines[-1] or "^c to close" in lines[-1])
+            and lines[-2].strip().replace("’", "'") == NAME.replace("’", "'")):
+        return lines[-1]
+    return ""
+
+
+def normalized_history(lines):
+    rows = transcript(lines)
+    # Codex removes the receipt from a previous user message on the next turn.
+    for _, author, body in rows:
+        if author == "you" and len(body) > 1 and RECEIPT.fullmatch(body[-1]):
+            body.pop()
+    return rows
+
+
+def new_reply(lines, previous, message):
+    """None means no verified turn. An empty string means only the prompt is visible."""
+    rows = normalized_history(lines)
+    # Find the longest overlap in case the screen scrolled. A single matching
+    # tail message is ambiguous when several turns have the same timestamp.
+    for n in range(min(len(rows), len(previous)), 0, -1):
+        if rows[:n] == previous[-n:]:
+            fresh = rows[n:]
+            break
+    else:
+        return None
+    # An earlier answer can arrive between the final draft check and the echo.
+    # In this case relay reports only that the new message appeared.
+    if previous[-1][1] == "you":
+        while fresh and fresh[0][1] == "dot":
+            fresh = fresh[1:]
+    if not fresh or fresh[0][1] != "you" or any(r[1] != "dot" for r in fresh[1:]):
+        return None
+    if not matches_message(fresh[0][2], message):
+        return None
+    return "\n\n".join("\n".join(r[2]).strip() for r in fresh[1:]).strip()
+
+
+@contextlib.contextmanager
+def terminal():
+    # Serialize all T3 threads on this machine against the same conversation.
+    with open(__file__, "rb") as lock, tempfile.TemporaryDirectory(prefix="t3-dot-") as cwd:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise DotError("Dot is already in use by another T3 thread.")
+        master, slave = pty.openpty()
+        proc = None
+        try:
+            cols, rows = 240, 128
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+            env = {k: os.environ[k] for k in ("HOME", "PATH", "USER", "LOGNAME", "TMPDIR", "LANG", "SHELL") if k in os.environ}
+            env.update(TERM="xterm-256color", LC_CTYPE="UTF-8")
+            proc = subprocess.Popen([CODEX, "--no-daemon", "--enable", "tui_dots", "--no-alt-screen",
+                                     "-c", "check_for_update_on_startup=false",
+                                     # New or changed hooks open a review screen that blocks startup.
+                                     "--disable", "hooks"],
+                                    cwd=cwd, env=env, stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+            os.close(slave)
+            slave = None
+            screen = pyte.Screen(cols, rows)
+            yield master, screen, pyte.ByteStream(screen)
+        finally:
+            if slave is not None:
+                os.close(slave)
+            os.close(master)
+            if proc is not None and proc.poll() is None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGTERM)
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+
+
+def relay(message, cancel):
+    with terminal() as (fd, screen, stream):
+        def wait_for(check, timeout, failure, settle=.15):
+            deadline = time.monotonic() + timeout
+            last, since = None, 0
+            while time.monotonic() < deadline:
+                if cancel.is_set():
+                    raise InterruptedError
+                if select.select([fd], [], [], .12)[0]:
+                    chunk = os.read(fd, 65536)
+                    if not chunk:
+                        raise DotError("Codex closed. Check Dot before retrying.")
+                    stream.feed(chunk)
+                    if select.select([fd], [], [], 0)[0]:
+                        continue
+                value = check([line.rstrip() for line in screen.display if line.strip()])
+                if value != last:
+                    last, since = value, time.monotonic()
+                if value and time.monotonic() - since >= settle:
+                    return value
+            if failure is not None:
+                raise DotError(failure)
+
+        def send(data):
+            if cancel.is_set():
+                raise InterruptedError
+            if os.write(fd, data) != len(data):
+                raise DotError("Incomplete terminal input. Check Dot before retrying.")
+
+        wait_for(lambda ls: EMPTY in ls[-5:] and any("for agents" in l for l in ls[-3:]),
+                 20, "Codex failed to start. Check codex login status and any startup prompts.")
+        send(b"/dot")
+        wait_for(lambda ls: "› /dot" in ls[-5:] and any("open your Dot conversation" in l for l in ls[-7:]),
+                 5, "Codex did not offer /dot. Nothing was sent.")
+        send(b"\r")
+        def ready(ls):
+            history = normalized_history(ls)
+            if IDLE in footer(ls) and EMPTY in ls[-6:] and history:
+                return history
+        previous = wait_for(ready, 30, "Could not verify an idle Dot with an empty composer. Nothing was sent.", .5)
+        pending = previous[-1][1] == "you"
+        for _, author, body in reversed(previous):
+            if author != "you":
+                break
+            if matches_message(body, message):
+                return "Dot adapter: This message is already visible in Dot without a reply. I didn't send it again."
+
+        def pasted(ls):
+            if IDLE not in footer(ls) or normalized_history(ls)[-1:] != previous[-1:]:
+                return False
+            start = next((i for i in range(len(ls)-1, -1, -1) if ls[i].startswith("› ")), None)
+            if start is None:
+                return False
+            composer = [ls[start][2:]] + [l for l in ls[start+1:-2] if l.strip("─ ")]
+            return matches_message(composer, message[:end])
+
+        # Codex hides a paste over 1,000 characters behind a placeholder.
+        # Keep each write below 1 KiB and drain the PTY between writes.
+        end = 0
+        while end < len(message):
+            start = end
+            chunk = message[start:].encode()[:960].decode(errors="ignore")
+            # Pasting multiline text midway through a quoted line can add ">"
+            # to later lines. Finish that line before pasting the comment.
+            if message[:start].rsplit("\n", 1)[-1].startswith("> ") and "\n" in chunk:
+                chunk = chunk[:chunk.index("\n")] or "\n"
+            elif start + len(chunk) < len(message) and "\n" in chunk:
+                chunk = chunk[:chunk.rindex("\n") + 1]
+            end += len(chunk)
+            send(b"\x1b[200~" + chunk.encode() + b"\x1b[201~")
+            wait_for(pasted, 4, "Could not verify the draft in Dot. Nothing was submitted.")
+        send(b"\r")
+        echoed = False
+        idle_since = None
+
+        def response(ls):
+            nonlocal echoed, idle_since
+            status = footer(ls)
+            reply = new_reply(ls, previous, message) if status else None
+            if reply is not None:
+                echoed = True
+                # The terminal gives us no ID tying a reply to a particular prompt.
+                if pending:
+                    return ("Dot adapter: Your new message is visible in Dot. An earlier message was unanswered, "
+                            "so I can't tell which message a reply belongs to. Check Dot for the answer.")
+            if IDLE in status and reply == "":
+                if idle_since is None:
+                    idle_since = time.monotonic()
+                elif time.monotonic() - idle_since >= 60:
+                    return "Dot adapter: Your message is visible in Dot. Dot has been idle for 60 seconds without a reply. Check Dot before resending."
+            else:
+                idle_since = None
+            return reply if IDLE in status else None
+
+        answer = wait_for(response, 600, None, .9)
+        if answer:
+            return answer
+        if echoed:
+            return "Dot adapter: Your message appeared in Dot, but I couldn't verify a reply within 10 minutes. Check Dot before resending."
+        raise DotError("Could not verify that your message appeared in Dot. Check Dot before resending.")
+
+
+output_lock = threading.Lock()
+
+
+def emit(**data):
+    with output_lock:
+        print(json.dumps({"jsonrpc": "2.0", **data}), flush=True)
+
+
+def run_prompt(req_id, session, message, cancel):
+    try:
+        answer = relay(message, cancel)
+        if not cancel.is_set():
+            emit(method="session/update", params={"sessionId": session, "update": {
+                "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": answer}}})
+        emit(id=req_id, result={"stopReason": "cancelled" if cancel.is_set() else "end_turn"})
+    except InterruptedError:
+        emit(id=req_id, result={"stopReason": "cancelled"})
+    except Exception as exc:
+        detail = str(exc) if isinstance(exc, DotError) else "Dot connection failed. Check Dot before resending."
+        emit(id=req_id, error={"code": -32000, "message": detail})
+
+
+def main():
+    global CODEX, NAME
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--codex", default=CODEX, help="Codex executable")
+    parser.add_argument("--name", default=NAME, help="Expected title of the signed-in Dot conversation")
+    args = parser.parse_args()
+    if not args.name.strip() or not args.name.isprintable():
+        parser.error("Use a nonempty, printable Dot name.")
+    CODEX, NAME = args.codex, args.name.strip()
+    options = [{"id": "model", "category": "model", "type": "select", "name": "Model",
+                "currentValue": MODEL, "options": [{"value": MODEL, "name": NAME}]}]
+    worker = active = None
+    cancel = threading.Event()
+    sessions = set()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    try:
+        for line in sys.stdin:
+            req_id = None
+            try:
+                req = json.loads(line)
+                method, params = req["method"], req.get("params") or {}
+                req_id = req.get("id")
+                sid = params.get("sessionId")
+                if method == "session/cancel" and sid == active:
+                    cancel.set()
+                if req_id is None:
+                    continue
+                if method == "initialize":
+                    result = {"protocolVersion": 1, "agentInfo": {"name": "dot-acp", "title": NAME, "version": "1.0.0"},
+                              "agentCapabilities": {}, "authMethods": []}
+                elif method == "session/new":
+                    sid = str(uuid.uuid4())
+                    sessions.add(sid)
+                    result = {"sessionId": sid, "configOptions": options, "models": {
+                        "currentModelId": MODEL, "availableModels": [{"modelId": MODEL, "name": NAME}]}}
+                elif method == "session/set_model" and params.get("modelId") == MODEL:
+                    result = {}
+                elif method == "session/set_config_option" and params.get("configId") == "model" and params.get("value") == MODEL:
+                    result = {"configOptions": options}
+                elif method == "session/prompt":
+                    if sid not in sessions:
+                        raise DotError("Unknown session. Start a new T3 thread.")
+                    if worker and worker.is_alive():
+                        raise DotError("A Dot request is already running.")
+                    message = user_text(params["prompt"])
+                    cancel, active = threading.Event(), sid
+                    worker = threading.Thread(target=run_prompt, args=(req_id, sid, message, cancel))
+                    worker.start()
+                    continue
+                else:
+                    emit(id=req_id, error={"code": -32601, "message": "Unsupported ACP method"})
+                    continue
+                emit(id=req_id, result=result)
+            except (KeyError, ValueError, TypeError, AttributeError, DotError) as exc:
+                emit(id=req_id, error={"code": -32602, "message": str(exc) if isinstance(exc, DotError) else "Invalid request"})
+    finally:
+        cancel.set()
+        if worker:
+            worker.join()
+
+
+if __name__ == "__main__":
+    main()
