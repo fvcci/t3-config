@@ -109,8 +109,15 @@ def user_text(blocks):
     return message
 
 
-def compact(s):
-    return "".join(unicodedata.normalize("NFC", s).split())
+def matches_message(lines, message):
+    # Allow padding and wraps, but preserve spaces within each rendered line.
+    remaining = unicodedata.normalize("NFC", message).strip()
+    for line in lines:
+        part = unicodedata.normalize("NFC", line).strip()
+        if not remaining.startswith(part):
+            return False
+        remaining = remaining[len(part):].lstrip()
+    return not remaining
 
 
 def transcript(lines):
@@ -145,6 +152,7 @@ def normalized_history(lines):
 
 
 def new_reply(lines, previous, message):
+    """None means no verified turn. An empty string means only the prompt is visible."""
     rows = normalized_history(lines)
     # Find the longest overlap in case the screen scrolled. A single matching
     # tail message is ambiguous when several turns have the same timestamp.
@@ -154,10 +162,14 @@ def new_reply(lines, previous, message):
             break
     else:
         return None
-    if len(fresh) < 2 or fresh[0][1] != "you" or any(r[1] != "dot" for r in fresh[1:]):
+    # An earlier answer can arrive between the final draft check and the echo.
+    # In this case relay reports only that the new message appeared.
+    if previous[-1][1] == "you":
+        while fresh and fresh[0][1] == "dot":
+            fresh = fresh[1:]
+    if not fresh or fresh[0][1] != "you" or any(r[1] != "dot" for r in fresh[1:]):
         return None
-    body = fresh[0][2]
-    if compact("\n".join(body)) != compact(message):
+    if not matches_message(fresh[0][2], message):
         return None
     return "\n\n".join("\n".join(r[2]).strip() for r in fresh[1:]).strip()
 
@@ -218,7 +230,8 @@ def relay(message, cancel):
                     last, since = value, time.monotonic()
                 if value and time.monotonic() - since >= settle:
                     return value
-            raise DotError(failure)
+            if failure is not None:
+                raise DotError(failure)
 
         def send(data):
             if cancel.is_set():
@@ -234,9 +247,16 @@ def relay(message, cancel):
         send(b"\r")
         def ready(ls):
             history = normalized_history(ls)
-            if IDLE in footer(ls) and EMPTY in ls[-6:] and history and history[-1][1] == "dot":
+            if IDLE in footer(ls) and EMPTY in ls[-6:] and history:
                 return history
         previous = wait_for(ready, 30, "Could not verify an idle Dot with an empty composer. Nothing was sent.", .5)
+        pending = previous[-1][1] == "you"
+        for _, author, body in reversed(previous):
+            if author != "you":
+                break
+            if matches_message(body, message):
+                return "Dot adapter: This message is already visible in Dot without a reply. I didn't send it again."
+
         def pasted(ls):
             if IDLE not in footer(ls) or normalized_history(ls)[-1:] != previous[-1:]:
                 return False
@@ -244,15 +264,7 @@ def relay(message, cancel):
             if start is None:
                 return False
             composer = [ls[start][2:]] + [l for l in ls[start+1:-2] if l.strip("─ ")]
-            # Allow terminal padding and line wraps, but require spaces inside
-            # each rendered line to match the text the user typed.
-            remaining = unicodedata.normalize("NFC", message[:end]).strip()
-            for line in composer:
-                part = unicodedata.normalize("NFC", line).strip()
-                if not remaining.startswith(part):
-                    return False
-                remaining = remaining[len(part):].lstrip()
-            return not remaining
+            return matches_message(composer, message[:end])
 
         # Codex hides a paste over 1,000 characters behind a placeholder.
         # Keep each write below 1 KiB and drain the PTY between writes.
@@ -270,8 +282,34 @@ def relay(message, cancel):
             send(b"\x1b[200~" + chunk.encode() + b"\x1b[201~")
             wait_for(pasted, 4, "Could not verify the draft in Dot. Nothing was submitted.")
         send(b"\r")
-        return wait_for(lambda ls: new_reply(ls, previous, message) if IDLE in footer(ls) else None,
-                        600, "No matching reply was verified. Check Dot before resending.", .9)
+        echoed = False
+        idle_since = None
+
+        def response(ls):
+            nonlocal echoed, idle_since
+            status = footer(ls)
+            reply = new_reply(ls, previous, message) if status else None
+            if reply is not None:
+                echoed = True
+                # The terminal gives us no ID tying a reply to a particular prompt.
+                if pending:
+                    return ("Dot adapter: Your new message is visible in Dot. An earlier message was unanswered, "
+                            "so I can't tell which message a reply belongs to. Check Dot for the answer.")
+            if IDLE in status and reply == "":
+                if idle_since is None:
+                    idle_since = time.monotonic()
+                elif time.monotonic() - idle_since >= 60:
+                    return "Dot adapter: Your message is visible in Dot. Dot has been idle for 60 seconds without a reply. Check Dot before resending."
+            else:
+                idle_since = None
+            return reply if IDLE in status else None
+
+        answer = wait_for(response, 600, None, .9)
+        if answer:
+            return answer
+        if echoed:
+            return "Dot adapter: Your message appeared in Dot, but I couldn't verify a reply within 10 minutes. Check Dot before resending."
+        raise DotError("Could not verify that your message appeared in Dot. Check Dot before resending.")
 
 
 output_lock = threading.Lock()

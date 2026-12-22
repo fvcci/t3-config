@@ -1,5 +1,6 @@
 """Exercise the installer offline with disposable T3 settings."""
 
+import contextlib
 import json
 import os
 import runpy
@@ -8,6 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -18,7 +20,7 @@ ROOT = Path(__file__).resolve().parent
 class DotTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        # These tests exercise parsing only. No terminal or Codex process starts.
+        # Stub the terminal dependency so tests never start Codex.
         with patch.dict(sys.modules, {"pyte": object()}):
             cls.dot = runpy.run_path(str(ROOT / "dot-acp"))
 
@@ -45,6 +47,92 @@ class DotTest(unittest.TestCase):
         status = "Dot · idle  ⌃c to close"
         self.assertFalse(footer(["Another Dot", status]))
         self.assertEqual(footer(["Felix's Dot", status]), status)
+
+    def relay(self, history, response, message="new question"):
+        """Run the relay against synthetic terminal screens and a virtual clock."""
+        dot = self.dot["relay"].__globals__
+        state = {"time": 0.0, "stage": 0, "text": "", "writes": [], "submitted": None}
+
+        class Screen:
+            @property
+            def display(self):
+                stage = state["stage"]
+                if stage == 0:
+                    return [dot["EMPTY"], "for agents"]
+                if stage == 1:
+                    return ["› /dot", "open your Dot conversation"]
+                rows, status = history, dot["IDLE"]
+                composer = dot["EMPTY"] if stage in (2, 4) else "› " + state["text"]
+                if stage == 4:
+                    rows, status = response(state, history, state["time"] - state["submitted"])
+                return rows + [composer, dot["NAME"], status + " ⌃c to close"]
+
+        @contextlib.contextmanager
+        def terminal():
+            yield 7, Screen(), None
+
+        def select(*args):
+            state["time"] += 0.2
+            return [], [], []
+
+        def write(fd, data):
+            state["writes"].append(data)
+            if data == b"/dot":
+                state["stage"] = 1
+            elif data == b"\r":
+                if state["stage"] == 1:
+                    state["stage"] = 2
+                else:
+                    state["stage"], state["submitted"] = 4, state["time"]
+            else:
+                state["text"] += data[6:-6].decode()
+                state["stage"] = 3
+            return len(data)
+
+        with patch.dict(dot, {"terminal": terminal}), patch.object(dot["select"], "select", select), \
+             patch.object(dot["os"], "write", write), patch.object(dot["time"], "monotonic", lambda: state["time"]):
+            try:
+                result = dot["relay"](message, threading.Event())
+            except dot["DotError"] as exc:
+                result = exc
+        return result, state
+
+    def test_relay_pending_and_replies(self):
+        row = lambda author, text: [f"12:00 {author} │ {text}"]
+        history = row("you", "old question") + row("dot", "old answer")
+        pending = history + row("you", "pending first") + ["       │ wrapped", "       │ Read 12:00"] + row("you", "pending second")
+        for message in ("pending first wrapped", "pending second"):
+            with self.subTest(message=message):
+                result, state = self.relay(pending, None, message)
+                self.assertIn("already visible", result)
+                self.assertEqual(state["writes"], [b"/dot", b"\r"])
+        for late_first in (True, False):
+            def ambiguous(state, history, elapsed):
+                late = row("dot", "unattributed answer")
+                new = row("you", state["text"])
+                return history + (late + new if late_first else new + late), "Dot · idle"
+            result, state = self.relay(pending, ambiguous)
+            self.assertIn("can't tell which message", result)
+            self.assertNotIn("unattributed answer", result)
+            self.assertEqual(state["text"], "new question")
+        for answer in ("new answer", "old answer"):
+            result, _ = self.relay(history, lambda state, history, elapsed: (
+                history + row("you", state["text"]) + row("dot", answer), "Dot · idle"))
+            self.assertEqual(result, answer)
+
+    def test_relay_timeouts(self):
+        history = ["12:00 you │ old", "12:00 dot │ answer"]
+        def response(state, history, elapsed, busy=False, echo=True):
+            rows = history + (["12:01 you │ " + state["text"]] if echo else [])
+            return rows, "Dot · busy" if busy and 40 <= elapsed < 50 else "Dot · idle"
+        for busy in (False, True):
+            result, state = self.relay(history, lambda s, h, t: response(s, h, t, busy=busy))
+            self.assertIn("idle for 60 seconds", result)
+            self.assertGreaterEqual(state["time"] - state["submitted"], 110 if busy else 60)
+        result, state = self.relay(history, lambda s, h, t: response(s, h, t, echo=False))
+        self.assertIsInstance(result, self.dot["DotError"])
+        self.assertIn("Could not verify that your message appeared", str(result))
+        self.assertGreaterEqual(state["time"] - state["submitted"], 600)
 
 
 class InstallerTest(unittest.TestCase):
